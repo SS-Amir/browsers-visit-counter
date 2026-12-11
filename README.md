@@ -55,6 +55,7 @@ python browsers_visit_counter.py
 | `--domain example.com` | Only include this domain and its subdomains |
 | `--from-date 2026-10-01` | Include visits from this local date (inclusive) |
 | `--to-date 2026-12-11` | Include visits through this local date (inclusive) |
+| `--diagnose` | Print every path checked and what was found there, then exit |
 | `--output my_report` | Output directory (default: `browser_visit_report`) |
 
 Examples:
@@ -119,16 +120,17 @@ youtube.com,201,88,44,21,96,0,450,2025-02-20 20:31:09,2026-12-09 23:58:41
 ## Where the data lives
 
 The script resolves these paths automatically — you should never need to edit them. Documented here so you can verify what it reads.
-
 | Browser | Windows | macOS | Linux |
 |---|---|---|---|
-| Chrome | `%LOCALAPPDATA%\Google\Chrome\User Data` | `~/Library/Application Support/Google/Chrome` | `~/.config/google-chrome` |
-| Chromium | `%LOCALAPPDATA%\Chromium\User Data` | `~/Library/Application Support/Chromium` | `~/.config/chromium`, `~/snap/chromium/common/chromium`, or `~/.var/app/org.chromium.Chromium/config/chromium` |
-| Edge | `%LOCALAPPDATA%\Microsoft\Edge\User Data` | `~/Library/Application Support/Microsoft Edge` | `~/.config/microsoft-edge` |
-| Brave | `%LOCALAPPDATA%\BraveSoftware\Brave-Browser\User Data` | `~/Library/Application Support/BraveSoftware/Brave-Browser` | `~/.config/BraveSoftware/Brave-Browser` |
-| Vivaldi | `%LOCALAPPDATA%\Vivaldi\User Data` | `~/Library/Application Support/Vivaldi` | `~/.config/vivaldi` |
-| Opera | `%APPDATA%\Opera Software\Opera Stable` | `~/Library/Application Support/com.operasoftware.Opera` | `~/.config/opera` |
-| Firefox | `%APPDATA%\Mozilla\Firefox` | `~/Library/Application Support/Firefox` | `~/.mozilla/firefox` |
+| Chrome | `%LOCALAPPDATA%\Google\Chrome\User Data` | `~/Library/Application Support/Google/Chrome` | `~/.config/google-chrome`, `~/.var/app/com.google.Chrome/config/google-chrome` |
+| Chromium | `%LOCALAPPDATA%\Chromium\User Data` | `~/Library/Application Support/Chromium` | `~/.config/chromium`, `~/snap/chromium/*/…`, `~/.var/app/org.chromium.Chromium/config/chromium` |
+| Edge | `%LOCALAPPDATA%\Microsoft\Edge\User Data` | `~/Library/Application Support/Microsoft Edge` | `~/.config/microsoft-edge`, `~/.var/app/com.microsoft.Edge/config/microsoft-edge` |
+| Brave | `%LOCALAPPDATA%\BraveSoftware\Brave-Browser\User Data` | `~/Library/Application Support/BraveSoftware/Brave-Browser` | `~/.config/BraveSoftware/Brave-Browser`, `~/snap/brave/current/.config/BraveSoftware/Brave-Browser`, `~/.var/app/com.brave.Browser/config/BraveSoftware/Brave-Browser` |
+| Vivaldi | `%LOCALAPPDATA%\Vivaldi\User Data` | `~/Library/Application Support/Vivaldi` | `~/.config/vivaldi`, `~/snap/vivaldi/current/.config/vivaldi`, `~/.var/app/com.vivaldi.Vivaldi/config/vivaldi` |
+| Opera | `%APPDATA%\Opera Software\Opera Stable` | `~/Library/Application Support/com.operasoftware.Opera` | `~/.config/opera`, `~/.var/app/com.opera.Opera/config/opera` |
+| Firefox | `%APPDATA%\Mozilla\Firefox` | `~/Library/Application Support/Firefox` | `~/.mozilla/firefox`, `~/snap/firefox/common/.mozilla/firefox`, `~/.var/app/org.mozilla.firefox/.mozilla/firefox` |
+
+On Linux, all listed candidates for each browser are probed and the first that exists is used. Run with `--diagnose` to see exactly which path was selected on your machine.
 
 Chromium browsers store each profile in a subfolder under the root (`Default/`, `Profile 1/`, ...), each with its own `History`. Opera stores a single `History` directly in the root. Firefox discovers profiles via `profiles.ini`.
 
@@ -166,6 +168,30 @@ Add an entry to `_chromium_roots()` in the script:
 
 Then add the browser's display name to `BROWSER_COLUMNS` at the top of the script — that's what controls the CSV columns and the console table. A name that appears in `BROWSER_COLUMNS` but has no discovery code becomes an
 all-zero column; a browser detected without a `BROWSER_COLUMNS` entry still counts toward `Total visits`, just not in its own column.
+
+## Troubleshooting
+
+If the script reports **"No … history databases were found"** but you do
+have a browser installed:
+
+```bash
+python browsers_visit_counter.py --diagnose
+```
+This prints every root path the script checks on your platform, whether each exists, and how many profiles were found inside. Three cases:
+
+    [MISS ] — the root path does not exist. Either the browser is not
+    installed the way the script expects, or it lives somewhere the script
+    doesn't know about. Compare the printed path to your browser's actual data
+    directory (see "Where the data lives" above).
+
+    [EMPTY] — the root exists but contains no History / places.sqlite
+    files. Usually means the browser has been launched but never used, or the
+    profile is stored in a non-standard subfolder.
+
+    [FOUND] — the script sees the profile and its database, and will read
+    it on a normal run.
+
+If a browser is installed via a layout not listed above (e.g. a niche Snap or Flatpak ID), add the candidate path to _chromium_roots() / _opera_profiles() in the script.
 
 ## Running tests
 
