@@ -188,4 +188,4 @@ Expected: 65 tests, all passing, in under a second. Tests use synthetic SQLite d
 
 ## License
 
-MIT — see `LICENSE`.
+MIT — see [`LICENSE`](LICENSE).
