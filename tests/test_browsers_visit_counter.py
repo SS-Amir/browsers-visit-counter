@@ -6,6 +6,7 @@ Run from the repository root:
 
 from __future__ import annotations
 
+import os
 import contextlib
 import csv
 import io
@@ -131,6 +132,22 @@ class TestDatabaseCopy(unittest.TestCase):
 
 
 class TestProfileDiscovery(unittest.TestCase):
+    def test_chromium_roots_prefers_existing_candidate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            # Simulate: Snap Chromium exists, native doesn't.
+            (home / "snap/chromium/common/chromium").mkdir(parents=True)
+            # Simulate: neither Brave candidate exists.
+            with patch.object(sys, "platform", "linux"), \
+                 patch("pathlib.Path.home", return_value=home), \
+                 patch.dict(os.environ, {}, clear=True):
+                roots = mod._chromium_roots()
+            self.assertEqual(
+                roots["Chromium"],
+                home / "snap/chromium/common/chromium",
+            )
+            # Nonexistent browser falls back to first candidate.
+            self.assertEqual(roots["Brave"], home / ".config/BraveSoftware/Brave-Browser")
     def test_chromium_profiles(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "Chrome"

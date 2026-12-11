@@ -36,7 +36,7 @@ from urllib.parse import urlsplit
 # Adding a name here without teaching the discovery code below about it simply
 # produces an always-zero column; adding a browser below without listing it here
 # still counts its visits in the Total column, just not per-browser.
-BROWSER_COLUMNS = ("Chrome", "Edge", "Brave", "Vivaldi", "Opera", "Firefox")
+BROWSER_COLUMNS = ("Chrome", "Chromium", "Edge", "Brave", "Vivaldi", "Opera", "Firefox")
 
 # Heuristic only: Python's standard library does not include the Public Suffix List.
 # These common suffixes need one extra label when identifying the registrable domain.
@@ -56,41 +56,71 @@ COMMON_MULTI_LABEL_SUFFIXES = {
 # ---------------------------------------------------------------------------
 
 def _chromium_roots() -> dict[str, Path]:
-    """Return {browser_name: root_path} for browsers that store History under
-    <root>/<profile>/History. On Windows that is <root>/User Data/<profile>/History;
-    on macOS and Linux the profile folders sit directly under the browser root."""
+    """Return {browser_name: root_path} for browsers using Chrome's History schema.
+
+    On Linux, browsers can be installed natively, as a Snap, or as a Flatpak;
+    each layout stores History in a different place. The first candidate per
+    browser that exists as a directory wins. If none exist, the first
+    candidate is returned so chromium_profiles() reports "no profiles"
+    against a plausible path rather than crashing.
+    """
     if sys.platform == "win32":
-        local = Path(os.environ.get("LOCALAPPDATA", ""))
+        local_env = os.environ.get("LOCALAPPDATA")
+        local = Path(local_env) if local_env else Path.home() / "AppData/Local"
         return {
-            "Chrome":  local / "Google/Chrome/User Data",
-            "Edge":    local / "Microsoft/Edge/User Data",
-            "Brave":   local / "BraveSoftware/Brave-Browser/User Data",
-            "Vivaldi": local / "Vivaldi/User Data",
+            "Chrome":   local / "Google/Chrome/User Data",
+            "Chromium": local / "Chromium/User Data",
+            "Edge":     local / "Microsoft/Edge/User Data",
+            "Brave":    local / "BraveSoftware/Brave-Browser/User Data",
+            "Vivaldi":  local / "Vivaldi/User Data",
         }
     if sys.platform == "darwin":
         base = Path.home() / "Library/Application Support"
         return {
-            "Chrome":  base / "Google/Chrome",
-            "Edge":    base / "Microsoft Edge",
-            "Brave":   base / "BraveSoftware/Brave-Browser",
-            "Vivaldi": base / "Vivaldi",
+            "Chrome":   base / "Google/Chrome",
+            "Chromium": base / "Chromium",
+            "Edge":     base / "Microsoft Edge",
+            "Brave":    base / "BraveSoftware/Brave-Browser",
+            "Vivaldi":  base / "Vivaldi",
         }
-    # Linux and other POSIX systems (native installs; Snap/Flatpak paths are
-    # sandboxed and not covered — see README).
-    config = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
-    return {
-        "Chrome":  config / "google-chrome",
-        "Edge":    config / "microsoft-edge",
-        "Brave":   config / "BraveSoftware/Brave-Browser",
-        "Vivaldi": config / "vivaldi",
-    }
 
+    # Linux and other POSIX systems: probe native, Snap, and Flatpak layouts.
+    home = Path.home()
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    config = Path(xdg) if xdg else home / ".config"
+
+    def _first_existing(*candidates: Path) -> Path:
+        for candidate in candidates:
+            if candidate.is_dir():
+                return candidate
+        return candidates[0]
+
+    return {
+        "Chrome":   _first_existing(config / "google-chrome"),
+        "Chromium": _first_existing(
+            config / "chromium",
+            home / "snap/chromium/common/chromium",
+            home / ".var/app/org.chromium.Chromium/config/chromium",
+        ),
+        "Edge":     _first_existing(config / "microsoft-edge"),
+        "Brave":    _first_existing(
+            config / "BraveSoftware/Brave-Browser",
+            home / "snap/brave/current/.config/BraveSoftware/Brave-Browser",
+            home / ".var/app/com.brave.Browser/config/BraveSoftware/Brave-Browser",
+        ),
+        "Vivaldi":  _first_existing(
+            config / "vivaldi",
+            home / "snap/vivaldi/current/.config/vivaldi",
+            home / ".var/app/com.vivaldi.Vivaldi/config/vivaldi",
+        ),
+    }
 
 def _opera_profiles() -> list[tuple[str, str, Path]]:
     """Opera (and Opera GX) store History directly in the profile directory,
     with no per-profile subfolder, so they need their own discovery routine."""
     if sys.platform == "win32":
-        roaming = Path(os.environ.get("APPDATA", ""))
+        appdata = os.environ.get("APPDATA")
+        roaming = Path(appdata) if appdata else Path.home() / "AppData/Roaming"
         candidates = [
             ("Opera", "Stable", roaming / "Opera Software/Opera Stable/History"),
             ("Opera", "GX",     roaming / "Opera Software/Opera GX Stable/History"),
@@ -102,7 +132,8 @@ def _opera_profiles() -> list[tuple[str, str, Path]]:
             ("Opera", "GX",     base / "com.operasoftware.OperaGX/History"),
         ]
     else:
-        config = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
+        xdg = os.environ.get("XDG_CONFIG_HOME")
+        config = Path(xdg) if xdg else Path.home() / ".config"
         candidates = [
             ("Opera", "Stable", config / "opera/History"),
             ("Opera", "GX",     config / "opera-gx/History"),
@@ -119,7 +150,9 @@ def _firefox_root() -> Path:
     contains profiles.ini wins.
     """
     if sys.platform == "win32":
-        return Path(os.environ.get("APPDATA", "")) / "Mozilla/Firefox"
+        appdata = os.environ.get("APPDATA")
+        roaming = Path(appdata) if appdata else Path.home() / "AppData/Roaming"
+        return roaming / "Mozilla/Firefox"
     if sys.platform == "darwin":
         return Path.home() / "Library/Application Support/Firefox"
 

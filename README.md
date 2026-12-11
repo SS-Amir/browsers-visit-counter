@@ -11,7 +11,7 @@ Browsers show you "top sites" but don't give raw visit counts, don't separate su
 ## Features
 
 - **No `pip install`.** Standard library only.
-- **Six browsers:** Chrome, Edge, Brave, Vivaldi, Opera / Opera GX, Firefox.
+- **Seven browsers:** Chrome, Chromium, Edge, Brave, Vivaldi, Opera / Opera GX, Firefox.
 - **Three platforms:** Windows, macOS, and Linux (native installs).
 - **Safe:** copies `History` + `-wal` + `-shm` to a temp dir before reading. Never touches live databases.
 - **Domain grouping** with a built-in suffix heuristic (`co.uk`, `com.au`, ...).
@@ -123,6 +123,7 @@ The script resolves these paths automatically — you should never need to edit 
 | Browser | Windows | macOS | Linux |
 |---|---|---|---|
 | Chrome | `%LOCALAPPDATA%\Google\Chrome\User Data` | `~/Library/Application Support/Google/Chrome` | `~/.config/google-chrome` |
+| Chromium | `%LOCALAPPDATA%\Chromium\User Data` | `~/Library/Application Support/Chromium` | `~/.config/chromium`, `~/snap/chromium/common/chromium`, or `~/.var/app/org.chromium.Chromium/config/chromium` |
 | Edge | `%LOCALAPPDATA%\Microsoft\Edge\User Data` | `~/Library/Application Support/Microsoft Edge` | `~/.config/microsoft-edge` |
 | Brave | `%LOCALAPPDATA%\BraveSoftware\Brave-Browser\User Data` | `~/Library/Application Support/BraveSoftware/Brave-Browser` | `~/.config/BraveSoftware/Brave-Browser` |
 | Vivaldi | `%LOCALAPPDATA%\Vivaldi\User Data` | `~/Library/Application Support/Vivaldi` | `~/.config/vivaldi` |
@@ -145,6 +146,7 @@ Chromium browsers store each profile in a subfolder under the root (`Default/`, 
   dependency).
 - **Snap and Flatpak installs are not covered on Linux.** Firefox and Chromium browsers installed via Snap or Flatpak store their data in sandboxed locations (`~/snap/...`, `~/.var/app/...`) that this script does not search. Native installs (apt, dnf, pacman, the official `.deb`/`.rpm`) work.
 - **Brave, Vivaldi, and Opera share Chrome's schema.** They are detected automatically and appear as their own columns. If you have another Chromium-based browser, see "Adding a browser" below.
+- **Snap and Flatpak installs on Linux are detected.** Firefox, Chromium, Brave, and Vivaldi each probe their native, Snap (`~/snap/...`), and Flatpak (`~/.var/app/...`) layouts, and use the first that exists. If you have the *same* browser installed both natively and via Snap/Flatpak, only the first-found layout is read — edit `_chromium_roots()` or `_firefox_root()` to swap the preference order if needed. Chrome and Edge are always read from their native locations (neither is commonly distributed as a snap).
 
 ## Adding a browser
 
@@ -171,4 +173,4 @@ all-zero column; a browser detected without a `BROWSER_COLUMNS` entry still coun
 python -m unittest discover -s tests -v
 ```
 
-Expected: 27 tests, all passing, in under a second. Tests use synthetic SQLite databases in `tempfile.TemporaryDirectory()` — they do not read your real history.
+Expected: 28 tests, all passing, in under a second. Tests use synthetic SQLite databases in `tempfile.TemporaryDirectory()` — they do not read your real history.
