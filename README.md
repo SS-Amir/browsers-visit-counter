@@ -185,7 +185,7 @@ This prints every root path the script checks on your platform, whether each exi
 
     [FOUND] — the script sees the profile and its database, and will read it on a normal run.
 
-If a browser is installed via a layout not listed above (e.g. a niche Snap or Flatpak ID), add the candidate path to _chromium_roots() / _opera_profiles() in the script.
+If a browser is installed via a layout not listed above (e.g. a niche Snap or Flatpak ID), add the candidate path to `_chromium_roots()` / `_opera_profiles()` in the script.
 
 ## Running tests
 
@@ -193,4 +193,4 @@ If a browser is installed via a layout not listed above (e.g. a niche Snap or Fl
 python -m unittest discover -s tests -v
 ```
 
-Expected: 28 tests, all passing, in under a second. Tests use synthetic SQLite databases in `tempfile.TemporaryDirectory()` — they do not read your real history.
+Expected: 65 tests, all passing, in under a second. Tests use synthetic SQLite databases in `tempfile.TemporaryDirectory()` — they do not read your real history.
