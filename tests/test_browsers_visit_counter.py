@@ -27,10 +27,17 @@ from unittest.mock import patch
 import browsers_visit_counter as mod
 
 
-# Chrome and Firefox epochs for 2024-01-01 00:00:00 UTC, and 2024-01-02,
-# used by the timestamp and date-range tests.
+# Chrome timestamps (microseconds since 1601-01-01 UTC) for mid-January and
+# mid-February 2024, chosen so local-timezone conversion stays in the same
+# month for every timezone (UTC-12 through UTC+14). This is what makes the
+# monthly_breakdown.csv tests deterministic across machines.
 CHROME_2024_01_01 = 13_348_540_800_000_000
 CHROME_2024_01_02 = 13_348_627_200_000_000
+CHROME_2024_01_15 = 13_349_750_400_000_000
+CHROME_2024_01_16 = 13_349_836_800_000_000
+CHROME_2024_02_15 = 13_352_428_800_000_000
+
+# Firefox timestamps (microseconds since Unix epoch) for the same dates.
 FIREFOX_2024_01_01 = 1_704_067_200_000_000
 
 
@@ -39,35 +46,51 @@ FIREFOX_2024_01_01 = 1_704_067_200_000_000
 # ---------------------------------------------------------------------------
 
 def make_chromium_db(path: Path, rows: list[tuple[str, int]]) -> None:
+    """Create a Chrome-schema History database. Duplicate URLs get one urls
+    row and multiple visits rows, matching the real browser schema."""
     conn = sqlite3.connect(path)
     conn.execute("CREATE TABLE urls (id INTEGER PRIMARY KEY, url TEXT)")
     conn.execute(
         "CREATE TABLE visits (id INTEGER PRIMARY KEY, url INTEGER, visit_time INTEGER)"
     )
-    for i, (url, t) in enumerate(rows, 1):
-        conn.execute("INSERT INTO urls VALUES (?, ?)", (i, url))
-        conn.execute("INSERT INTO visits VALUES (?, ?, ?)", (i, i, t))
+    url_to_id: dict[str, int] = {}
+    for url, t in rows:
+        if url not in url_to_id:
+            cursor = conn.execute("INSERT INTO urls (url) VALUES (?)", (url,))
+            url_to_id[url] = cursor.lastrowid
+        conn.execute(
+            "INSERT INTO visits (url, visit_time) VALUES (?, ?)",
+            (url_to_id[url], t),
+        )
     conn.commit()
     conn.close()
 
 
 def make_firefox_db(path: Path, rows: list[tuple[str, int]]) -> None:
+    """Create a Firefox places.sqlite. Duplicate URLs share one moz_places row."""
     conn = sqlite3.connect(path)
     conn.execute("CREATE TABLE moz_places (id INTEGER PRIMARY KEY, url TEXT)")
     conn.execute(
         "CREATE TABLE moz_historyvisits "
         "(id INTEGER PRIMARY KEY, place_id INTEGER, visit_date INTEGER)"
     )
-    for i, (url, t) in enumerate(rows, 1):
-        conn.execute("INSERT INTO moz_places VALUES (?, ?)", (i, url))
-        conn.execute("INSERT INTO moz_historyvisits VALUES (?, ?, ?)", (i, i, t))
+    url_to_id: dict[str, int] = {}
+    for url, t in rows:
+        if url not in url_to_id:
+            cursor = conn.execute("INSERT INTO moz_places (url) VALUES (?)", (url,))
+            url_to_id[url] = cursor.lastrowid
+        conn.execute(
+            "INSERT INTO moz_historyvisits (place_id, visit_date) VALUES (?, ?)",
+            (url_to_id[url], t),
+        )
     conn.commit()
     conn.close()
 
 
 def make_firefox_profile(root: Path, profile_subpath: str, name: str,
                         rows: list[tuple[str, int]]) -> Path:
-    """Create a full Firefox layout with profiles.ini and places.sqlite."""
+    """Create a full Firefox layout with profiles.ini and places.sqlite.
+    Overwrites profiles.ini — use only when setting up a single profile."""
     profile_dir = root / profile_subpath
     profile_dir.mkdir(parents=True, exist_ok=True)
     make_firefox_db(profile_dir / "places.sqlite", rows)
@@ -143,6 +166,10 @@ class TestTimestamps(unittest.TestCase):
             datetime(2024, 1, 1, tzinfo=timezone.utc),
         )
 
+    def test_chrome_time_overflow_returns_none(self):
+        # 10^20 microseconds is roughly 3 million years — must not raise.
+        self.assertIsNone(mod.chrome_time(10**20))
+
     def test_firefox_time_none_and_zero(self):
         self.assertIsNone(mod.firefox_time(None))
         self.assertIsNone(mod.firefox_time(0))
@@ -175,9 +202,15 @@ class TestDateHelpers(unittest.TestCase):
         formatted = mod.format_date(datetime.now(timezone.utc))
         self.assertRegex(formatted, r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$")
 
+    def test_format_date_converts_utc_to_local(self):
+        utc_dt = datetime(2024, 6, 15, 12, 0, tzinfo=timezone.utc)
+        # The function's contract is that it calls .astimezone() before formatting.
+        expected = utc_dt.astimezone().strftime("%Y-%m-%d %H:%M:%S")
+        self.assertEqual(mod.format_date(utc_dt), expected)
+
 
 # ---------------------------------------------------------------------------
-# Database copy
+# Database copy (including WAL/SHM sidecars — the whole reason this function exists)
 # ---------------------------------------------------------------------------
 
 class TestDatabaseCopy(unittest.TestCase):
@@ -198,6 +231,26 @@ class TestDatabaseCopy(unittest.TestCase):
             try:
                 result = sqlite3.connect(copied).execute("SELECT x FROM t").fetchone()
                 self.assertEqual(result, (42,))
+            finally:
+                import shutil
+                shutil.rmtree(copied.parent, ignore_errors=True)
+
+    def test_copies_wal_and_shm_sidecars(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "History"
+            src.write_bytes(b"main")
+            Path(str(src) + "-wal").write_bytes(b"wal data")
+            Path(str(src) + "-shm").write_bytes(b"shm data")
+
+            copied = mod.copy_sqlite_database(src)
+            try:
+                self.assertIsNotNone(copied)
+                wal = Path(str(copied) + "-wal")
+                shm = Path(str(copied) + "-shm")
+                self.assertTrue(wal.is_file())
+                self.assertTrue(shm.is_file())
+                self.assertEqual(wal.read_bytes(), b"wal data")
+                self.assertEqual(shm.read_bytes(), b"shm data")
             finally:
                 import shutil
                 shutil.rmtree(copied.parent, ignore_errors=True)
@@ -226,7 +279,7 @@ class TestProfileDiscovery(unittest.TestCase):
     def test_chromium_profiles_missing_root(self):
         self.assertEqual(mod.chromium_profiles(Path("/nonexistent"), "Chrome"), [])
 
-    def test_firefox_profiles(self):
+    def test_firefox_profiles_single(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "Firefox"
             db = make_firefox_profile(
@@ -239,6 +292,44 @@ class TestProfileDiscovery(unittest.TestCase):
             self.assertEqual(browser, "Firefox")
             self.assertEqual(name, "default")
             self.assertEqual(path, db)
+
+    def test_firefox_profiles_multiple(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "Firefox"
+            p1 = root / "Profiles/one"
+            p2 = root / "Profiles/two"
+            p1.mkdir(parents=True)
+            p2.mkdir(parents=True)
+            make_firefox_db(p1 / "places.sqlite",
+                            [("https://a.com/x", FIREFOX_2024_01_01)])
+            make_firefox_db(p2 / "places.sqlite",
+                            [("https://b.com/x", FIREFOX_2024_01_01)])
+            (root / "profiles.ini").write_text(
+                "[Profile0]\nName=first\nIsRelative=1\nPath=Profiles/one\n"
+                "[Profile1]\nName=second\nIsRelative=1\nPath=Profiles/two\n",
+                encoding="utf-8",
+            )
+            profiles = mod.firefox_profiles(root)
+            self.assertEqual(len(profiles), 2)
+            names = {p[1] for p in profiles}
+            self.assertEqual(names, {"first", "second"})
+
+    def test_firefox_profiles_absolute_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            external = Path(tmp) / "external-profile"
+            external.mkdir()
+            make_firefox_db(external / "places.sqlite",
+                            [("https://a.com/x", FIREFOX_2024_01_01)])
+            ff_root = Path(tmp) / "firefox"
+            ff_root.mkdir()
+            (ff_root / "profiles.ini").write_text(
+                f"[Profile0]\nName=external\nIsRelative=0\nPath={external}\n",
+                encoding="utf-8",
+            )
+            profiles = mod.firefox_profiles(ff_root)
+            self.assertEqual(len(profiles), 1)
+            self.assertEqual(profiles[0][1], "external")
+            self.assertEqual(profiles[0][2], external / "places.sqlite")
 
     def test_firefox_profiles_missing_ini(self):
         self.assertEqual(mod.firefox_profiles(Path("/nonexistent")), [])
@@ -260,6 +351,36 @@ class TestProfileDiscovery(unittest.TestCase):
             self.assertEqual(name, "Stable")
             self.assertEqual(path, stable)
 
+    def test_opera_profiles_linux(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            stable = home / ".config/opera/History"
+            stable.parent.mkdir(parents=True)
+            stable.write_bytes(b"fake")
+
+            with patch.object(sys, "platform", "linux"), \
+                 patch("pathlib.Path.home", return_value=home), \
+                 patch.dict(os.environ, {}, clear=True):
+                profiles = mod._opera_profiles()
+
+            self.assertEqual(len(profiles), 1)
+            self.assertEqual(profiles[0][2], stable)
+
+    def test_opera_profiles_macos(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            stable = home / "Library/Application Support/com.operasoftware.Opera/History"
+            stable.parent.mkdir(parents=True)
+            stable.write_bytes(b"fake")
+
+            with patch.object(sys, "platform", "darwin"), \
+                 patch("pathlib.Path.home", return_value=home), \
+                 patch.dict(os.environ, {}, clear=True):
+                profiles = mod._opera_profiles()
+
+            self.assertEqual(len(profiles), 1)
+            self.assertEqual(profiles[0][2], stable)
+
     def test_opera_profiles_missing(self):
         with tempfile.TemporaryDirectory() as tmp:
             with patch.object(sys, "platform", "win32"), \
@@ -268,75 +389,126 @@ class TestProfileDiscovery(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
-# Platform path detection
+# Platform path detection — every branch, every browser, every layout
 # ---------------------------------------------------------------------------
 
 class TestPathDetection(unittest.TestCase):
+    def _roots(self, platform: str, home: Path, env: dict[str, str] | None = None) -> dict[str, Path]:
+        with patch.object(sys, "platform", platform), \
+             patch("pathlib.Path.home", return_value=home), \
+             patch.dict(os.environ, env or {}, clear=True):
+            return mod._chromium_roots()
+
+    def _firefox(self, platform: str, home: Path, env: dict[str, str] | None = None) -> Path:
+        with patch.object(sys, "platform", platform), \
+             patch("pathlib.Path.home", return_value=home), \
+             patch.dict(os.environ, env or {}, clear=True):
+            return mod._firefox_root()
+
+    # -- Chromium-family on Windows --
+
     def test_chromium_roots_windows(self):
         with tempfile.TemporaryDirectory() as tmp:
             local = Path(tmp) / "AppData/Local"
-            with patch.object(sys, "platform", "win32"), \
-                 patch.dict(os.environ, {"LOCALAPPDATA": str(local)}, clear=True):
-                roots = mod._chromium_roots()
+            roots = self._roots("win32", Path(tmp), {"LOCALAPPDATA": str(local)})
+            self.assertEqual(roots["Chrome"],   local / "Google/Chrome/User Data")
+            self.assertEqual(roots["Chromium"], local / "Chromium/User Data")
+            self.assertEqual(roots["Edge"],     local / "Microsoft/Edge/User Data")
+            self.assertEqual(roots["Brave"],    local / "BraveSoftware/Brave-Browser/User Data")
+            self.assertEqual(roots["Vivaldi"],  local / "Vivaldi/User Data")
 
-            self.assertEqual(
-                roots["Chrome"],
-                local / "Google/Chrome/User Data",
-            )
-            self.assertEqual(
-                roots["Chromium"],
-                local / "Chromium/User Data",
-            )
-            self.assertEqual(
-                roots["Edge"],
-                local / "Microsoft/Edge/User Data",
-            )
-            self.assertEqual(
-                roots["Brave"],
-                local / "BraveSoftware/Brave-Browser/User Data",
-            )
-            self.assertEqual(roots["Vivaldi"], local / "Vivaldi/User Data")
-
-    def test_chromium_roots_windows_empty_env_falls_back_to_home(self):
+    def test_chromium_roots_windows_empty_localappdata_falls_back_to_home(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
-            with patch.object(sys, "platform", "win32"), \
-                 patch("pathlib.Path.home", return_value=home), \
-                 patch.dict(os.environ, {"LOCALAPPDATA": ""}, clear=True):
-                roots = mod._chromium_roots()
-
+            roots = self._roots("win32", home, {"LOCALAPPDATA": ""})
             self.assertEqual(
                 roots["Chrome"],
                 home / "AppData/Local/Google/Chrome/User Data",
             )
 
-    def test_chromium_roots_linux_prefers_first_existing(self):
+    # -- Chromium-family on macOS (previously untested branch) --
+
+    def test_chromium_roots_macos(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
-            (home / "snap/chromium/current/.config/chromium").mkdir(parents=True)
-            with patch.object(sys, "platform", "linux"), \
-                 patch("pathlib.Path.home", return_value=home), \
-                 patch.dict(os.environ, {}, clear=True):
-                roots = mod._chromium_roots()
+            roots = self._roots("darwin", home)
+            base = home / "Library/Application Support"
+            self.assertEqual(roots["Chrome"],   base / "Google/Chrome")
+            self.assertEqual(roots["Chromium"], base / "Chromium")
+            self.assertEqual(roots["Edge"],     base / "Microsoft Edge")
+            self.assertEqual(roots["Brave"],    base / "BraveSoftware/Brave-Browser")
+            self.assertEqual(roots["Vivaldi"],  base / "Vivaldi")
 
-            self.assertEqual(
-                roots["Chromium"],
-                home / "snap/chromium/current/.config/chromium",
-            )
+    # -- Chromium-family on Linux: each layout picked when it alone exists --
 
-    def test_chromium_roots_linux_fallback_to_first_candidate(self):
+    def test_chromium_roots_linux_native(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
-            with patch.object(sys, "platform", "linux"), \
-                 patch("pathlib.Path.home", return_value=home), \
-                 patch.dict(os.environ, {}, clear=True):
-                roots = mod._chromium_roots()
+            native = home / ".config/google-chrome"
+            native.mkdir(parents=True)
+            roots = self._roots("linux", home)
+            self.assertEqual(roots["Chrome"], native)
 
-            # None of Brave's candidates exist; first candidate is returned.
+    def test_chromium_roots_linux_flatpak_chrome(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            flatpak = home / ".var/app/com.google.Chrome/config/google-chrome"
+            flatpak.mkdir(parents=True)
+            roots = self._roots("linux", home)
+            self.assertEqual(roots["Chrome"], flatpak)
+
+    def test_chromium_roots_linux_snap_chromium(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            snap = home / "snap/chromium/current/.config/chromium"
+            snap.mkdir(parents=True)
+            roots = self._roots("linux", home)
+            self.assertEqual(roots["Chromium"], snap)
+
+    def test_chromium_roots_linux_flatpak_chromium(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            flatpak = home / ".var/app/org.chromium.Chromium/config/chromium"
+            flatpak.mkdir(parents=True)
+            roots = self._roots("linux", home)
+            self.assertEqual(roots["Chromium"], flatpak)
+
+    def test_chromium_roots_linux_flatpak_brave(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            flatpak = home / ".var/app/com.brave.Browser/config/BraveSoftware/Brave-Browser"
+            flatpak.mkdir(parents=True)
+            roots = self._roots("linux", home)
+            self.assertEqual(roots["Brave"], flatpak)
+
+    def test_chromium_roots_linux_nothing_exists_falls_back_to_first_candidate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            roots = self._roots("linux", home)
             self.assertEqual(
                 roots["Brave"],
                 home / ".config/BraveSoftware/Brave-Browser",
             )
+
+    # -- Firefox on each platform --
+
+    def test_firefox_root_windows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            roaming = Path(tmp)
+            result = self._firefox("win32", home=Path(tmp), env={"APPDATA": str(roaming)})
+            self.assertEqual(result, roaming / "Mozilla/Firefox")
+
+    def test_firefox_root_windows_empty_appdata_falls_back_to_home(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            result = self._firefox("win32", home, {"APPDATA": ""})
+            self.assertEqual(result, home / "AppData/Roaming/Mozilla/Firefox")
+
+    def test_firefox_root_macos(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            result = self._firefox("darwin", home)
+            self.assertEqual(result, home / "Library/Application Support/Firefox")
 
     def test_firefox_root_linux_native(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -344,9 +516,7 @@ class TestPathDetection(unittest.TestCase):
             native = home / ".mozilla/firefox"
             native.mkdir(parents=True)
             (native / "profiles.ini").write_text("", encoding="utf-8")
-            with patch.object(sys, "platform", "linux"), \
-                 patch("pathlib.Path.home", return_value=home):
-                self.assertEqual(mod._firefox_root(), native)
+            self.assertEqual(self._firefox("linux", home), native)
 
     def test_firefox_root_linux_snap(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -354,9 +524,7 @@ class TestPathDetection(unittest.TestCase):
             snap = home / "snap/firefox/common/.mozilla/firefox"
             snap.mkdir(parents=True)
             (snap / "profiles.ini").write_text("", encoding="utf-8")
-            with patch.object(sys, "platform", "linux"), \
-                 patch("pathlib.Path.home", return_value=home):
-                self.assertEqual(mod._firefox_root(), snap)
+            self.assertEqual(self._firefox("linux", home), snap)
 
     def test_firefox_root_linux_flatpak(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -364,17 +532,15 @@ class TestPathDetection(unittest.TestCase):
             flatpak = home / ".var/app/org.mozilla.firefox/.mozilla/firefox"
             flatpak.mkdir(parents=True)
             (flatpak / "profiles.ini").write_text("", encoding="utf-8")
-            with patch.object(sys, "platform", "linux"), \
-                 patch("pathlib.Path.home", return_value=home):
-                self.assertEqual(mod._firefox_root(), flatpak)
+            self.assertEqual(self._firefox("linux", home), flatpak)
 
     def test_firefox_root_linux_fallback_when_nothing_exists(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
-            with patch.object(sys, "platform", "linux"), \
-                 patch("pathlib.Path.home", return_value=home):
-                # Native default is returned when no candidate has profiles.ini.
-                self.assertEqual(mod._firefox_root(), home / ".mozilla/firefox")
+            self.assertEqual(
+                self._firefox("linux", home),
+                home / ".mozilla/firefox",
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -492,20 +658,29 @@ class TestEndToEnd(unittest.TestCase):
     def _run_main(self, argv: list[str]) -> tuple[int, str]:
         with patch.object(sys, "argv", argv):
             buf = io.StringIO()
-            with contextlib.redirect_stdout(buf):
+            err = io.StringIO()
+            with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(err):
                 rc = mod.main()
             return rc, buf.getvalue()
 
     def _isolate(self, chromium_roots: dict[str, Path],
                  opera: list[tuple[str, str, Path]] | None = None,
                  firefox_root: Path | None = None):
-        """Return a context manager that stubs out real path discovery."""
+        """Return a tuple of patch objects to stub out real path discovery."""
         return (
             patch.object(mod, "_chromium_roots", return_value=chromium_roots),
             patch.object(mod, "_opera_profiles", return_value=opera or []),
             patch.object(mod, "_firefox_root",
                          return_value=firefox_root or Path("/nonexistent")),
         )
+
+    @staticmethod
+    def _apply(patches):
+        """Combine three patch objects into one context manager."""
+        cm = contextlib.ExitStack()
+        for p in patches:
+            cm.enter_context(p)
+        return cm
 
     def test_full_pipeline(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -543,7 +718,7 @@ class TestEndToEnd(unittest.TestCase):
                 opera=[("Opera", "Stable", opera_db)],
                 firefox_root=ff_root,
             )
-            with patches[0], patches[1], patches[2]:
+            with self._apply(patches):
                 rc, stdout = self._run_main(["prog", "--output", str(output)])
 
             self.assertEqual(rc, 0)
@@ -567,7 +742,7 @@ class TestEndToEnd(unittest.TestCase):
             self.assertTrue((output / "url_details.csv").is_file())
             self.assertTrue((output / "monthly_breakdown.csv").is_file())
 
-    def test_date_range_filter(self):
+    def test_from_date_filter(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
             chrome_root = tmp / "chrome"
@@ -580,7 +755,7 @@ class TestEndToEnd(unittest.TestCase):
 
             output = tmp / "out"
             patches = self._isolate({"Chrome": chrome_root})
-            with patches[0], patches[1], patches[2]:
+            with self._apply(patches):
                 rc, _ = self._run_main([
                     "prog", "--output", str(output),
                     "--from-date", "2024-01-02",
@@ -590,12 +765,38 @@ class TestEndToEnd(unittest.TestCase):
             with (output / "domain_summary.csv").open(encoding="utf-8-sig") as f:
                 rows = {r["domain"]: r for r in csv.DictReader(f)}
 
-            # Visits on 2024-01-01 must be dropped by --from-date.
             self.assertNotIn("before-1.com", rows)
             self.assertNotIn("before-2.com", rows)
             # The visit on the cutoff date itself is inclusive and must survive.
             self.assertIn("after.com", rows)
             self.assertEqual(int(rows["after.com"]["Chrome visits"]), 1)
+
+    def test_to_date_filter(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            chrome_root = tmp / "chrome"
+            (chrome_root / "Default").mkdir(parents=True)
+            make_chromium_db(chrome_root / "Default" / "History", [
+                ("https://early.com/x", CHROME_2024_01_01),
+                ("https://on-boundary.com/x", CHROME_2024_01_02),
+                ("https://late.com/x", CHROME_2024_01_15),
+            ])
+
+            output = tmp / "out"
+            patches = self._isolate({"Chrome": chrome_root})
+            with self._apply(patches):
+                rc, _ = self._run_main([
+                    "prog", "--output", str(output),
+                    "--to-date", "2024-01-02",
+                ])
+
+            self.assertEqual(rc, 0)
+            with (output / "domain_summary.csv").open(encoding="utf-8-sig") as f:
+                rows = {r["domain"]: r for r in csv.DictReader(f)}
+
+            self.assertIn("early.com", rows)
+            self.assertIn("on-boundary.com", rows)   # --to-date is inclusive
+            self.assertNotIn("late.com", rows)       # after cutoff, excluded
 
     def test_domain_filter(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -610,7 +811,7 @@ class TestEndToEnd(unittest.TestCase):
 
             output = tmp / "out"
             patches = self._isolate({"Chrome": chrome_root})
-            with patches[0], patches[1], patches[2]:
+            with self._apply(patches):
                 rc, _ = self._run_main([
                     "prog", "--output", str(output),
                     "--domain", "example.com",
@@ -635,7 +836,7 @@ class TestEndToEnd(unittest.TestCase):
 
             output = tmp / "out"
             patches = self._isolate({"Chrome": chrome_root})
-            with patches[0], patches[1], patches[2]:
+            with self._apply(patches):
                 rc, _ = self._run_main([
                     "prog", "--output", str(output),
                     "--separate-subdomains",
@@ -649,7 +850,7 @@ class TestEndToEnd(unittest.TestCase):
 
     def test_no_sources_returns_1(self):
         patches = self._isolate({})
-        with patches[0], patches[1], patches[2]:
+        with self._apply(patches):
             rc, stdout = self._run_main(["prog", "--output", "/tmp/never-used"])
 
         self.assertEqual(rc, 1)
@@ -666,7 +867,7 @@ class TestEndToEnd(unittest.TestCase):
             ])
 
             patches = self._isolate({"Chrome": chrome_root})
-            with patches[0], patches[1], patches[2]:
+            with self._apply(patches):
                 rc, stdout = self._run_main([
                     "prog", "--output", str(tmp / "out"),
                     "--domain", "does-not-exist.com",
@@ -676,11 +877,11 @@ class TestEndToEnd(unittest.TestCase):
             self.assertIn("No matching recorded visits were found", stdout)
 
     def test_invalid_date_range_rejected(self):
-        with self.assertRaises(SystemExit):
-            with patch.object(sys, "argv", [
-                "prog", "--from-date", "2026-12-31", "--to-date", "2026-01-01",
-            ]):
-                with contextlib.redirect_stderr(io.StringIO()):
+        with patch.object(sys, "argv", [
+            "prog", "--from-date", "2026-12-31", "--to-date", "2026-01-01",
+        ]):
+            with contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit):
                     mod.main()
 
     def test_diagnose_flag_short_circuits_main(self):
@@ -696,6 +897,105 @@ class TestEndToEnd(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn("Platform:", output)
         self.assertIn("Total profiles found: 0", output)
+
+    # -- File content checks: the two CSVs that used to be "exists only" --
+
+    def test_url_details_csv_content(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            chrome_root = tmp / "chrome"
+            (chrome_root / "Default").mkdir(parents=True)
+            make_chromium_db(chrome_root / "Default" / "History", [
+                # Same URL twice — must aggregate to visits=2.
+                ("https://example.com/a", CHROME_2024_01_01),
+                ("https://example.com/a", CHROME_2024_01_02),
+                # Different URL — visits=1.
+                ("https://example.com/b", CHROME_2024_01_01),
+            ])
+
+            output = tmp / "out"
+            patches = self._isolate({"Chrome": chrome_root})
+            with self._apply(patches):
+                self._run_main(["prog", "--output", str(output)])
+
+            with (output / "url_details.csv").open(encoding="utf-8-sig") as f:
+                reader = csv.DictReader(f)
+                headers = reader.fieldnames
+                rows = list(reader)
+
+            self.assertEqual(
+                headers, ["domain_group", "browser", "visits", "url"]
+            )
+            self.assertEqual(len(rows), 2)
+
+            by_url = {r["url"]: int(r["visits"]) for r in rows}
+            self.assertEqual(by_url["https://example.com/a"], 2)
+            self.assertEqual(by_url["https://example.com/b"], 1)
+
+            # Sorted descending by visits, so the 2-visit row comes first.
+            self.assertEqual(rows[0]["url"], "https://example.com/a")
+            self.assertEqual(int(rows[0]["visits"]), 2)
+
+    def test_monthly_breakdown_csv_content(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            chrome_root = tmp / "chrome"
+            (chrome_root / "Default").mkdir(parents=True)
+            make_chromium_db(chrome_root / "Default" / "History", [
+                # Two visits, same domain, both mid-January UTC. These stay in
+                # January local time on every supported timezone.
+                ("https://example.com/a", CHROME_2024_01_15),
+                ("https://example.com/b", CHROME_2024_01_16),
+                # One visit mid-February UTC -> always lands in February local.
+                ("https://example.com/c", CHROME_2024_02_15),
+            ])
+
+            output = tmp / "out"
+            patches = self._isolate({"Chrome": chrome_root})
+            with self._apply(patches):
+                self._run_main(["prog", "--output", str(output)])
+
+            with (output / "monthly_breakdown.csv").open(encoding="utf-8-sig") as f:
+                rows = list(csv.DictReader(f))
+
+            self.assertEqual(len(rows), 2)
+            self.assertEqual(
+                set(rows[0].keys()),
+                {"domain_group", "browser", "month", "visits"},
+            )
+            by_month = {r["month"]: int(r["visits"]) for r in rows}
+            self.assertEqual(by_month["2024-01"], 2)
+            self.assertEqual(by_month["2024-02"], 1)
+            self.assertTrue(all(r["domain_group"] == "example.com" for r in rows))
+            self.assertTrue(all(r["browser"] == "Chrome" for r in rows))
+
+    def test_csv_header_matches_browser_columns(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            chrome_root = tmp / "chrome"
+            (chrome_root / "Default").mkdir(parents=True)
+            make_chromium_db(chrome_root / "Default" / "History", [
+                ("https://example.com/a", CHROME_2024_01_01),
+            ])
+
+            output = tmp / "out"
+            patches = self._isolate({"Chrome": chrome_root})
+            with self._apply(patches):
+                self._run_main(["prog", "--output", str(output)])
+
+            with (output / "domain_summary.csv").open(encoding="utf-8-sig") as f:
+                headers = next(csv.reader(f))
+
+            # Adding a browser to BROWSER_COLUMNS must propagate to the CSV
+            # header automatically — this test pins that contract.
+            expected = (
+                ["domain"]
+                + [f"{b} visits" for b in mod.BROWSER_COLUMNS]
+                + ["Total visits",
+                   "First recorded visit (local)",
+                   "Last recorded visit (local)"]
+            )
+            self.assertEqual(headers, expected)
 
 
 if __name__ == "__main__":
