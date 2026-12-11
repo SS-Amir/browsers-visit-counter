@@ -45,9 +45,7 @@ htmlcov/
 coverage.xml
 *.cover
 
-# ============================================================
 # Editors and IDEs
-# ============================================================
 .vscode/
 .idea/
 *.swp
@@ -57,9 +55,7 @@ coverage.xml
 .pydevproject
 .settings/
 
-# ============================================================
 # Operating systems
-# ============================================================
 .DS_Store
 .DS_Store?
 ._*
@@ -70,9 +66,11 @@ ehthumbs.db
 Desktop.ini
 $RECYCLE.BIN/
 
-# ============================================================
 # Local personal notes (optional — remove if you don't use these)
-# ============================================================
 notes/
 TODO.local
 *.local
+
+# Tempfile leftovers (see tempfile.TemporaryDirectory)
+tmp*/
+browser_history_*/
