@@ -111,13 +111,30 @@ def _opera_profiles() -> list[tuple[str, str, Path]]:
 
 
 def _firefox_root() -> Path:
-    """Firefox's data directory for this OS."""
+    """Firefox's data directory for this OS.
+
+    On Linux there are three common layouts: the traditional ~/.mozilla/firefox
+    (apt/dnf/pacman), the Snap sandbox (~/snap/firefox/common/...), and the
+    Flatpak sandbox (~/.var/app/...). All are probed; the first that actually
+    contains profiles.ini wins.
+    """
     if sys.platform == "win32":
         return Path(os.environ.get("APPDATA", "")) / "Mozilla/Firefox"
     if sys.platform == "darwin":
         return Path.home() / "Library/Application Support/Firefox"
-    return Path.home() / ".mozilla/firefox"
 
+    home = Path.home()
+    candidates = (
+        home / ".mozilla/firefox",                                       # native
+        home / "snap/firefox/common/.mozilla/firefox",                   # snap
+        home / ".var/app/org.mozilla.firefox/.mozilla/firefox",          # flatpak
+    )
+    for candidate in candidates:
+        if (candidate / "profiles.ini").is_file():
+            return candidate
+    # None found: return the native default so firefox_profiles() reports
+    # "no profiles" against a real-looking path, not an empty string.
+    return candidates[0]
 
 # ---------------------------------------------------------------------------
 # Database discovery and reading
