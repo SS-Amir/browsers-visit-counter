@@ -1,6 +1,7 @@
 """
 Browser Visit Counter
-Counts recorded URL visit events in Chrome, Microsoft Edge, and Firefox on Windows.
+Counts recorded URL visit events in Chrome, Edge, Brave, Vivaldi, Opera, and
+Firefox on Windows, macOS, and Linux.
 
 No third-party packages required.
 Outputs:
@@ -9,10 +10,10 @@ Outputs:
   browser_visit_report/monthly_breakdown.csv
 
 Examples:
-  python counter.py
-  python counter.py --separate-subdomains
-  python counter.py --domain example.com
-  python counter.py --from-date 2026-10-01 --to-date 2026-12-11
+  python browser_visit_counter.py
+  python browser_visit_counter.py --separate-subdomains
+  python browser_visit_counter.py --domain example.com
+  python browser_visit_counter.py --from-date 2026-10-01 --to-date 2026-12-11
 """
 
 from __future__ import annotations
@@ -23,6 +24,7 @@ import csv
 import os
 import shutil
 import sqlite3
+import sys
 import tempfile
 from collections import Counter, defaultdict
 from datetime import date, datetime, timezone
@@ -30,9 +32,11 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 
-CHROME_ROOT = Path(os.environ.get("LOCALAPPDATA", "")) / "Google/Chrome/User Data"
-EDGE_ROOT = Path(os.environ.get("LOCALAPPDATA", "")) / "Microsoft/Edge/User Data"
-FIREFOX_ROOT = Path(os.environ.get("APPDATA", "")) / "Mozilla/Firefox"
+# Browsers that get their own column in domain_summary.csv and the console table.
+# Adding a name here without teaching the discovery code below about it simply
+# produces an always-zero column; adding a browser below without listing it here
+# still counts its visits in the Total column, just not per-browser.
+BROWSER_COLUMNS = ("Chrome", "Edge", "Brave", "Vivaldi", "Opera", "Firefox")
 
 # Heuristic only: Python's standard library does not include the Public Suffix List.
 # These common suffixes need one extra label when identifying the registrable domain.
@@ -46,6 +50,78 @@ COMMON_MULTI_LABEL_SUFFIXES = {
     "com.mx", "com.tw", "com.hk", "com.my",
 }
 
+
+# ---------------------------------------------------------------------------
+# Path discovery (platform-specific)
+# ---------------------------------------------------------------------------
+
+def _chromium_roots() -> dict[str, Path]:
+    """Return {browser_name: root_path} for browsers that store History under
+    <root>/<profile>/History. On Windows that is <root>/User Data/<profile>/History;
+    on macOS and Linux the profile folders sit directly under the browser root."""
+    if sys.platform == "win32":
+        local = Path(os.environ.get("LOCALAPPDATA", ""))
+        return {
+            "Chrome":  local / "Google/Chrome/User Data",
+            "Edge":    local / "Microsoft/Edge/User Data",
+            "Brave":   local / "BraveSoftware/Brave-Browser/User Data",
+            "Vivaldi": local / "Vivaldi/User Data",
+        }
+    if sys.platform == "darwin":
+        base = Path.home() / "Library/Application Support"
+        return {
+            "Chrome":  base / "Google/Chrome",
+            "Edge":    base / "Microsoft Edge",
+            "Brave":   base / "BraveSoftware/Brave-Browser",
+            "Vivaldi": base / "Vivaldi",
+        }
+    # Linux and other POSIX systems (native installs; Snap/Flatpak paths are
+    # sandboxed and not covered — see README).
+    config = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
+    return {
+        "Chrome":  config / "google-chrome",
+        "Edge":    config / "microsoft-edge",
+        "Brave":   config / "BraveSoftware/Brave-Browser",
+        "Vivaldi": config / "vivaldi",
+    }
+
+
+def _opera_profiles() -> list[tuple[str, str, Path]]:
+    """Opera (and Opera GX) store History directly in the profile directory,
+    with no per-profile subfolder, so they need their own discovery routine."""
+    if sys.platform == "win32":
+        roaming = Path(os.environ.get("APPDATA", ""))
+        candidates = [
+            ("Opera", "Stable", roaming / "Opera Software/Opera Stable/History"),
+            ("Opera", "GX",     roaming / "Opera Software/Opera GX Stable/History"),
+        ]
+    elif sys.platform == "darwin":
+        base = Path.home() / "Library/Application Support"
+        candidates = [
+            ("Opera", "Stable", base / "com.operasoftware.Opera/History"),
+            ("Opera", "GX",     base / "com.operasoftware.OperaGX/History"),
+        ]
+    else:
+        config = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
+        candidates = [
+            ("Opera", "Stable", config / "opera/History"),
+            ("Opera", "GX",     config / "opera-gx/History"),
+        ]
+    return [(b, p, path) for b, p, path in candidates if path.is_file()]
+
+
+def _firefox_root() -> Path:
+    """Firefox's data directory for this OS."""
+    if sys.platform == "win32":
+        return Path(os.environ.get("APPDATA", "")) / "Mozilla/Firefox"
+    if sys.platform == "darwin":
+        return Path.home() / "Library/Application Support/Firefox"
+    return Path.home() / ".mozilla/firefox"
+
+
+# ---------------------------------------------------------------------------
+# Database discovery and reading
+# ---------------------------------------------------------------------------
 
 def copy_sqlite_database(source: Path) -> Path | None:
     """Copy a SQLite DB and its WAL/SHM sidecars to a temporary directory."""
@@ -69,7 +145,7 @@ def copy_sqlite_database(source: Path) -> Path | None:
 
 
 def chromium_profiles(root: Path, browser_name: str) -> list[tuple[str, str, Path]]:
-    """Find profiles for Chromium-based browsers such as Chrome and Edge."""
+    """Find profiles for Chromium-based browsers such as Chrome, Edge, Brave, Vivaldi."""
     profiles = []
     if not root.is_dir():
         return profiles
@@ -79,9 +155,10 @@ def chromium_profiles(root: Path, browser_name: str) -> list[tuple[str, str, Pat
             profiles.append((browser_name, folder.name, folder / "History"))
     return profiles
 
-def firefox_profiles() -> list[tuple[str, str, Path]]:
+
+def firefox_profiles(root: Path) -> list[tuple[str, str, Path]]:
     profiles = []
-    ini_path = FIREFOX_ROOT / "profiles.ini"
+    ini_path = root / "profiles.ini"
     if not ini_path.is_file():
         return profiles
 
@@ -99,12 +176,17 @@ def firefox_profiles() -> list[tuple[str, str, Path]]:
         if not relative_path:
             continue
         is_relative = config.getboolean(section, "IsRelative", fallback=True)
-        profile_dir = (FIREFOX_ROOT / relative_path) if is_relative else Path(relative_path)
+        profile_dir = (root / relative_path) if is_relative else Path(relative_path)
         db = profile_dir / "places.sqlite"
         if db.is_file():
             name = config.get(section, "Name", fallback=profile_dir.name)
             profiles.append(("Firefox", name, db))
     return profiles
+
+
+# ---------------------------------------------------------------------------
+# Timestamp conversion
+# ---------------------------------------------------------------------------
 
 def chrome_time(value: int | None) -> datetime | None:
     if value is None or value <= 0:
@@ -126,7 +208,13 @@ def firefox_time(value: int | None) -> datetime | None:
         return None
 
 
+# ---------------------------------------------------------------------------
+# Per-browser readers
+# ---------------------------------------------------------------------------
+
 def read_chromium(db_path: Path, profile: str, browser_name: str) -> list[dict]:
+    """Read History from a Chrome-schema database (Chrome, Edge, Brave,
+    Vivaldi, Opera — they all share the urls/visits schema)."""
     rows = []
     copied = copy_sqlite_database(db_path)
     if copied is None:
@@ -182,12 +270,9 @@ def read_firefox(db_path: Path, profile: str) -> list[dict]:
     return rows
 
 
-def hostname_from_url(url: str) -> str:
-    try:
-        host = urlsplit(url).hostname
-        return (host or "").lower().rstrip(".")
-    except ValueError:
-        return ""
+# ---------------------------------------------------------------------------
+# URL parsing and grouping
+# ---------------------------------------------------------------------------
 
 def is_http_url(url: str) -> bool:
     try:
@@ -195,8 +280,17 @@ def is_http_url(url: str) -> bool:
     except ValueError:
         return False
 
+
+def hostname_from_url(url: str) -> str:
+    try:
+        host = urlsplit(url).hostname
+        return (host or "").lower().rstrip(".")
+    except ValueError:
+        return ""
+
+
 def base_domain(host: str) -> str:
-    """Approximate registrable domain; see limitation in script description."""
+    """Approximate registrable domain; see limitation in script docstring."""
     if not host:
         return "(no domain)"
     if host == "localhost" or host.replace(".", "").isdigit() or ":" in host:
@@ -211,6 +305,10 @@ def base_domain(host: str) -> str:
         return ".".join(labels[-3:])
     return suffix2
 
+
+# ---------------------------------------------------------------------------
+# Output helpers
+# ---------------------------------------------------------------------------
 
 def parse_date(value: str) -> date:
     """Parse a date supplied in YYYY-MM-DD format."""
@@ -233,9 +331,14 @@ def write_csv(path: Path, headers: list[str], rows: list[dict]) -> None:
         writer.writerows(rows)
 
 
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Count recorded URL visit events in Chrome, Edge, and Firefox on Windows."
+        description="Count recorded URL visit events in Chrome, Edge, Brave, "
+                    "Vivaldi, Opera, and Firefox.",
     )
     parser.add_argument(
         "--separate-subdomains",
@@ -266,23 +369,28 @@ def main() -> int:
     if args.from_date and args.to_date and args.from_date > args.to_date:
         parser.error("--from-date must be on or before --to-date.")
 
-    sources = (
-        chromium_profiles(CHROME_ROOT, "Chrome")
-        + chromium_profiles(EDGE_ROOT, "Edge")
-        + firefox_profiles()
-    )
+    # Discover every profile we can find across all supported browsers.
+    sources: list[tuple[str, str, Path]] = []
+    for browser, root in _chromium_roots().items():
+        sources.extend(chromium_profiles(root, browser))
+    sources.extend(_opera_profiles())
+    sources.extend(firefox_profiles(_firefox_root()))
+
     if not sources:
-        print("No Chrome, Edge, or Firefox history databases were found in the standard Windows locations.")
+        print("No Chrome, Edge, Brave, Vivaldi, Opera, or Firefox history "
+              "databases were found.")
         return 1
 
-        all_visits = []
+    # Read every recorded visit from every discovered profile.
+    all_visits: list[dict] = []
     for browser, profile, db_path in sources:
         print(f"Reading {browser} - {profile}...")
         if browser == "Firefox":
             all_visits.extend(read_firefox(db_path, profile))
         else:
             all_visits.extend(read_chromium(db_path, profile, browser))
-            
+
+    # Filter: HTTP/HTTPS only, hostname present, optional domain scope, date range.
     domain_filter = args.domain.lower().strip().lstrip(".") if args.domain else None
     selected = []
     for item in all_visits:
@@ -314,16 +422,18 @@ def main() -> int:
     output_dir = Path(args.output)
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    summary = defaultdict(lambda: {
-        "Chrome": 0, "Edge": 0, "Firefox": 0, "Total": 0, "first": None, "last": None
-    })
+    # Aggregate. Keys are added dynamically for any browser name seen; the
+    # BROWSER_COLUMNS tuple below determines which columns are emitted.
+    summary: dict[str, dict] = defaultdict(
+        lambda: {"Total": 0, "first": None, "last": None}
+    )
     url_counts = Counter()
     monthly = Counter()
 
     for item in selected:
         group = item["domain_group"]
         browser = item["browser"]
-        summary[group][browser] += 1
+        summary[group][browser] = summary[group].get(browser, 0) + 1
         summary[group]["Total"] += 1
         moment = item["visited_at"]
         if moment:
@@ -334,17 +444,16 @@ def main() -> int:
             monthly[(group, browser, moment.astimezone().strftime("%Y-%m"))] += 1
         url_counts[(group, browser, item["url"])] += 1
 
+    # Build the domain_summary.csv rows.
     summary_rows = []
     for domain, values in sorted(summary.items(), key=lambda pair: pair[1]["Total"], reverse=True):
-        summary_rows.append({
-            "domain": domain,
-            "Chrome visits": values["Chrome"],
-            "Edge visits": values["Edge"],
-            "Firefox visits": values["Firefox"],
-            "Total visits": values["Total"],
-            "First recorded visit (local)": format_date(values["first"]),
-            "Last recorded visit (local)": format_date(values["last"]),
-        })
+        row = {"domain": domain}
+        for browser in BROWSER_COLUMNS:
+            row[f"{browser} visits"] = values.get(browser, 0)
+        row["Total visits"] = values["Total"]
+        row["First recorded visit (local)"] = format_date(values["first"])
+        row["Last recorded visit (local)"] = format_date(values["last"])
+        summary_rows.append(row)
 
     url_rows = [
         {"domain_group": domain, "browser": browser, "visits": count, "url": url}
@@ -357,12 +466,12 @@ def main() -> int:
         for (domain, browser, month), count in sorted(monthly.items())
     ]
 
-    write_csv(
-        output_dir / "domain_summary.csv",
-        ["domain", "Chrome visits", "Edge visits", "Firefox visits", "Total visits",
-         "First recorded visit (local)", "Last recorded visit (local)"],
-        summary_rows,
+    csv_headers = (
+        ["domain"]
+        + [f"{b} visits" for b in BROWSER_COLUMNS]
+        + ["Total visits", "First recorded visit (local)", "Last recorded visit (local)"]
     )
+    write_csv(output_dir / "domain_summary.csv", csv_headers, summary_rows)
     write_csv(
         output_dir / "url_details.csv",
         ["domain_group", "browser", "visits", "url"],
@@ -374,12 +483,21 @@ def main() -> int:
         monthly_rows,
     )
 
+    # Console summary.
+    header = (
+        f"{'DOMAIN':30} "
+        + " ".join(f"{b.upper():>8}" for b in BROWSER_COLUMNS)
+        + f" {'TOTAL':>9}"
+    )
     print("\nVisit totals (recorded history entries):")
-    print(f"{'DOMAIN':39} {'CHROME':>9} {'EDGE':>9} {'FIREFOX':>9} {'TOTAL':>9}")
-    print("-" * 79)
+    print(header)
+    print("-" * len(header))
     for row in summary_rows[:30]:
-        print(f"{row['domain'][:39]:39} {row['Chrome visits']:9} "
-              f"{row['Edge visits']:9} {row['Firefox visits']:9} {row['Total visits']:9}")
+        line = f"{row['domain'][:30]:30} "
+        line += " ".join(f"{row[f'{b} visits']:8}" for b in BROWSER_COLUMNS)
+        line += f" {row['Total visits']:9}"
+        print(line)
+
     print(f"\nTotal recorded visits analyzed: {len(selected):,}")
     if args.from_date or args.to_date:
         start_label = args.from_date.isoformat() if args.from_date else "earliest available"
@@ -388,7 +506,8 @@ def main() -> int:
     print(f"Reports saved to: {output_dir.resolve()}")
     print("Note: private sessions and deleted history are not included.")
     if not args.separate_subdomains:
-        print("Note: base-domain grouping uses a built-in suffix heuristic, not the full Public Suffix List.")
+        print("Note: base-domain grouping uses a built-in suffix heuristic, "
+              "not the full Public Suffix List.")
     return 0
 
 
