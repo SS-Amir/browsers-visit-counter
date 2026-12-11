@@ -179,17 +179,11 @@ python browsers_visit_counter.py --diagnose
 ```
 This prints every root path the script checks on your platform, whether each exists, and how many profiles were found inside. Three cases:
 
-    [MISS ] — the root path does not exist. Either the browser is not
-    installed the way the script expects, or it lives somewhere the script
-    doesn't know about. Compare the printed path to your browser's actual data
-    directory (see "Where the data lives" above).
+    [MISS ] — the root path does not exist. Either the browser is not installed the way the script expects, or it lives somewhere the script doesn't know about. Compare the printed path to your browser's actual data directory (see "Where the data lives" above).
 
-    [EMPTY] — the root exists but contains no History / places.sqlite
-    files. Usually means the browser has been launched but never used, or the
-    profile is stored in a non-standard subfolder.
+    [EMPTY] — the root exists but contains no History / places.sqlite files. Usually means the browser has been launched but never used, or the profile is stored in a non-standard subfolder.
 
-    [FOUND] — the script sees the profile and its database, and will read
-    it on a normal run.
+    [FOUND] — the script sees the profile and its database, and will read it on a normal run.
 
 If a browser is installed via a layout not listed above (e.g. a niche Snap or Flatpak ID), add the candidate path to _chromium_roots() / _opera_profiles() in the script.
 
