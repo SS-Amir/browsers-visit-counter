@@ -1,0 +1,396 @@
+"""
+Browser Visit Counter
+Counts recorded URL visit events in Chrome, Microsoft Edge, and Firefox on Windows.
+
+No third-party packages required.
+Outputs:
+  browser_visit_report/domain_summary.csv
+  browser_visit_report/url_details.csv
+  browser_visit_report/monthly_breakdown.csv
+
+Examples:
+  python counter.py
+  python counter.py --separate-subdomains
+  python counter.py --domain example.com
+  python counter.py --from-date 2026-10-01 --to-date 2026-12-11
+"""
+
+from __future__ import annotations
+
+import argparse
+import configparser
+import csv
+import os
+import shutil
+import sqlite3
+import tempfile
+from collections import Counter, defaultdict
+from datetime import date, datetime, timezone
+from pathlib import Path
+from urllib.parse import urlsplit
+
+
+CHROME_ROOT = Path(os.environ.get("LOCALAPPDATA", "")) / "Google/Chrome/User Data"
+EDGE_ROOT = Path(os.environ.get("LOCALAPPDATA", "")) / "Microsoft/Edge/User Data"
+FIREFOX_ROOT = Path(os.environ.get("APPDATA", "")) / "Mozilla/Firefox"
+
+# Heuristic only: Python's standard library does not include the Public Suffix List.
+# These common suffixes need one extra label when identifying the registrable domain.
+COMMON_MULTI_LABEL_SUFFIXES = {
+    "co.uk", "org.uk", "ac.uk", "gov.uk",
+    "com.au", "net.au", "org.au", "edu.au",
+    "co.nz", "org.nz", "govt.nz",
+    "co.jp", "ne.jp", "or.jp",
+    "com.br", "com.cn", "com.sg", "com.tr",
+    "co.in", "firm.in", "net.in", "org.in",
+    "com.mx", "com.tw", "com.hk", "com.my",
+}
+
+
+def copy_sqlite_database(source: Path) -> Path | None:
+    """Copy a SQLite DB and its WAL/SHM sidecars to a temporary directory."""
+    if not source.is_file():
+        return None
+
+    temp_dir = Path(tempfile.mkdtemp(prefix="browser_history_"))
+    destination = temp_dir / source.name
+
+    try:
+        shutil.copy2(source, destination)
+        for suffix in ("-wal", "-shm"):
+            sidecar = Path(str(source) + suffix)
+            if sidecar.exists():
+                shutil.copy2(sidecar, Path(str(destination) + suffix))
+        return destination
+    except OSError as exc:
+        print(f"[!] Could not copy {source}: {exc}")
+        shutil.rmtree(temp_dir, ignore_errors=True)
+        return None
+
+
+def chromium_profiles(root: Path, browser_name: str) -> list[tuple[str, str, Path]]:
+    """Find profiles for Chromium-based browsers such as Chrome and Edge."""
+    profiles = []
+    if not root.is_dir():
+        return profiles
+
+    for folder in root.iterdir():
+        if folder.is_dir() and (folder / "History").is_file():
+            profiles.append((browser_name, folder.name, folder / "History"))
+    return profiles
+
+def firefox_profiles() -> list[tuple[str, str, Path]]:
+    profiles = []
+    ini_path = FIREFOX_ROOT / "profiles.ini"
+    if not ini_path.is_file():
+        return profiles
+
+    config = configparser.RawConfigParser()
+    try:
+        config.read(ini_path, encoding="utf-8")
+    except (OSError, configparser.Error) as exc:
+        print(f"[!] Could not read Firefox profiles.ini: {exc}")
+        return profiles
+
+    for section in config.sections():
+        if not section.startswith("Profile"):
+            continue
+        relative_path = config.get(section, "Path", fallback="")
+        if not relative_path:
+            continue
+        is_relative = config.getboolean(section, "IsRelative", fallback=True)
+        profile_dir = (FIREFOX_ROOT / relative_path) if is_relative else Path(relative_path)
+        db = profile_dir / "places.sqlite"
+        if db.is_file():
+            name = config.get(section, "Name", fallback=profile_dir.name)
+            profiles.append(("Firefox", name, db))
+    return profiles
+
+def chrome_time(value: int | None) -> datetime | None:
+    if value is None or value <= 0:
+        return None
+    # Chrome timestamps: microseconds since 1601-01-01 UTC.
+    try:
+        return datetime.fromtimestamp(value / 1_000_000 - 11_644_473_600, timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def firefox_time(value: int | None) -> datetime | None:
+    if value is None or value <= 0:
+        return None
+    # Firefox visit_date: microseconds since Unix epoch.
+    try:
+        return datetime.fromtimestamp(value / 1_000_000, timezone.utc)
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def read_chromium(db_path: Path, profile: str, browser_name: str) -> list[dict]:
+    rows = []
+    copied = copy_sqlite_database(db_path)
+    if copied is None:
+        return rows
+    try:
+        connection = sqlite3.connect(f"file:{copied.as_posix()}?mode=ro", uri=True)
+        query = """
+            SELECT urls.url, visits.visit_time
+            FROM visits
+            JOIN urls ON urls.id = visits.url
+            WHERE urls.url IS NOT NULL
+        """
+        for url, raw_time in connection.execute(query):
+            rows.append({
+                "browser": browser_name,
+                "profile": profile,
+                "url": url,
+                "visited_at": chrome_time(raw_time),
+            })
+        connection.close()
+    except sqlite3.Error as exc:
+        print(f"[!] {browser_name} database error ({profile}): {exc}")
+    finally:
+        shutil.rmtree(copied.parent, ignore_errors=True)
+    return rows
+
+
+def read_firefox(db_path: Path, profile: str) -> list[dict]:
+    rows = []
+    copied = copy_sqlite_database(db_path)
+    if copied is None:
+        return rows
+    try:
+        connection = sqlite3.connect(f"file:{copied.as_posix()}?mode=ro", uri=True)
+        query = """
+            SELECT moz_places.url, moz_historyvisits.visit_date
+            FROM moz_historyvisits
+            JOIN moz_places ON moz_places.id = moz_historyvisits.place_id
+            WHERE moz_places.url IS NOT NULL
+        """
+        for url, raw_time in connection.execute(query):
+            rows.append({
+                "browser": "Firefox",
+                "profile": profile,
+                "url": url,
+                "visited_at": firefox_time(raw_time),
+            })
+        connection.close()
+    except sqlite3.Error as exc:
+        print(f"[!] Firefox database error ({profile}): {exc}")
+    finally:
+        shutil.rmtree(copied.parent, ignore_errors=True)
+    return rows
+
+
+def hostname_from_url(url: str) -> str:
+    try:
+        host = urlsplit(url).hostname
+        return (host or "").lower().rstrip(".")
+    except ValueError:
+        return ""
+
+def is_http_url(url: str) -> bool:
+    try:
+        return urlsplit(url).scheme.lower() in ("http", "https")
+    except ValueError:
+        return False
+
+def base_domain(host: str) -> str:
+    """Approximate registrable domain; see limitation in script description."""
+    if not host:
+        return "(no domain)"
+    if host == "localhost" or host.replace(".", "").isdigit() or ":" in host:
+        return host
+
+    labels = host.split(".")
+    if len(labels) <= 2:
+        return host
+
+    suffix2 = ".".join(labels[-2:])
+    if suffix2 in COMMON_MULTI_LABEL_SUFFIXES and len(labels) >= 3:
+        return ".".join(labels[-3:])
+    return suffix2
+
+
+def parse_date(value: str) -> date:
+    """Parse a date supplied in YYYY-MM-DD format."""
+    try:
+        return date.fromisoformat(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            f"Invalid date '{value}'. Use YYYY-MM-DD, for example 2026-01-31."
+        ) from exc
+
+
+def format_date(value: datetime | None) -> str:
+    return value.astimezone().strftime("%Y-%m-%d %H:%M:%S") if value else ""
+
+
+def write_csv(path: Path, headers: list[str], rows: list[dict]) -> None:
+    with path.open("w", newline="", encoding="utf-8-sig") as handle:
+        writer = csv.DictWriter(handle, fieldnames=headers)
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Count recorded URL visit events in Chrome, Edge, and Firefox on Windows."
+    )
+    parser.add_argument(
+        "--separate-subdomains",
+        action="store_true",
+        help="Group by exact hostname instead of combining subdomains.",
+    )
+    parser.add_argument(
+        "--domain",
+        help="Only include this domain and its subdomains (e.g. example.com).",
+    )
+    parser.add_argument(
+        "--from-date",
+        type=parse_date,
+        help="Include visits from this local date (YYYY-MM-DD), inclusive.",
+    )
+    parser.add_argument(
+        "--to-date",
+        type=parse_date,
+        help="Include visits through this local date (YYYY-MM-DD), inclusive.",
+    )
+    parser.add_argument(
+        "--output",
+        default="browser_visit_report",
+        help="Output directory (default: browser_visit_report).",
+    )
+    args = parser.parse_args()
+
+    if args.from_date and args.to_date and args.from_date > args.to_date:
+        parser.error("--from-date must be on or before --to-date.")
+
+    sources = (
+        chromium_profiles(CHROME_ROOT, "Chrome")
+        + chromium_profiles(EDGE_ROOT, "Edge")
+        + firefox_profiles()
+    )
+    if not sources:
+        print("No Chrome, Edge, or Firefox history databases were found in the standard Windows locations.")
+        return 1
+
+        all_visits = []
+    for browser, profile, db_path in sources:
+        print(f"Reading {browser} - {profile}...")
+        if browser == "Firefox":
+            all_visits.extend(read_firefox(db_path, profile))
+        else:
+            all_visits.extend(read_chromium(db_path, profile, browser))
+            
+    domain_filter = args.domain.lower().strip().lstrip(".") if args.domain else None
+    selected = []
+    for item in all_visits:
+        if not is_http_url(item["url"]):
+            continue
+        host = hostname_from_url(item["url"])
+        if not host:
+            continue
+        if domain_filter and not (host == domain_filter or host.endswith("." + domain_filter)):
+            continue
+
+        moment = item["visited_at"]
+        if moment is None:
+            continue
+        local_date = moment.astimezone().date()
+        if args.from_date and local_date < args.from_date:
+            continue
+        if args.to_date and local_date > args.to_date:
+            continue
+
+        item["hostname"] = host
+        item["domain_group"] = host if args.separate_subdomains else base_domain(host)
+        selected.append(item)
+
+    if not selected:
+        print("No matching recorded visits were found.")
+        return 0
+
+    output_dir = Path(args.output)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    summary = defaultdict(lambda: {
+        "Chrome": 0, "Edge": 0, "Firefox": 0, "Total": 0, "first": None, "last": None
+    })
+    url_counts = Counter()
+    monthly = Counter()
+
+    for item in selected:
+        group = item["domain_group"]
+        browser = item["browser"]
+        summary[group][browser] += 1
+        summary[group]["Total"] += 1
+        moment = item["visited_at"]
+        if moment:
+            if summary[group]["first"] is None or moment < summary[group]["first"]:
+                summary[group]["first"] = moment
+            if summary[group]["last"] is None or moment > summary[group]["last"]:
+                summary[group]["last"] = moment
+            monthly[(group, browser, moment.astimezone().strftime("%Y-%m"))] += 1
+        url_counts[(group, browser, item["url"])] += 1
+
+    summary_rows = []
+    for domain, values in sorted(summary.items(), key=lambda pair: pair[1]["Total"], reverse=True):
+        summary_rows.append({
+            "domain": domain,
+            "Chrome visits": values["Chrome"],
+            "Edge visits": values["Edge"],
+            "Firefox visits": values["Firefox"],
+            "Total visits": values["Total"],
+            "First recorded visit (local)": format_date(values["first"]),
+            "Last recorded visit (local)": format_date(values["last"]),
+        })
+
+    url_rows = [
+        {"domain_group": domain, "browser": browser, "visits": count, "url": url}
+        for (domain, browser, url), count in sorted(
+            url_counts.items(), key=lambda pair: pair[1], reverse=True
+        )
+    ]
+    monthly_rows = [
+        {"domain_group": domain, "browser": browser, "month": month, "visits": count}
+        for (domain, browser, month), count in sorted(monthly.items())
+    ]
+
+    write_csv(
+        output_dir / "domain_summary.csv",
+        ["domain", "Chrome visits", "Edge visits", "Firefox visits", "Total visits",
+         "First recorded visit (local)", "Last recorded visit (local)"],
+        summary_rows,
+    )
+    write_csv(
+        output_dir / "url_details.csv",
+        ["domain_group", "browser", "visits", "url"],
+        url_rows,
+    )
+    write_csv(
+        output_dir / "monthly_breakdown.csv",
+        ["domain_group", "browser", "month", "visits"],
+        monthly_rows,
+    )
+
+    print("\nVisit totals (recorded history entries):")
+    print(f"{'DOMAIN':39} {'CHROME':>9} {'EDGE':>9} {'FIREFOX':>9} {'TOTAL':>9}")
+    print("-" * 79)
+    for row in summary_rows[:30]:
+        print(f"{row['domain'][:39]:39} {row['Chrome visits']:9} "
+              f"{row['Edge visits']:9} {row['Firefox visits']:9} {row['Total visits']:9}")
+    print(f"\nTotal recorded visits analyzed: {len(selected):,}")
+    if args.from_date or args.to_date:
+        start_label = args.from_date.isoformat() if args.from_date else "earliest available"
+        end_label = args.to_date.isoformat() if args.to_date else "latest available"
+        print(f"Date range (inclusive, local time): {start_label} to {end_label}")
+    print(f"Reports saved to: {output_dir.resolve()}")
+    print("Note: private sessions and deleted history are not included.")
+    if not args.separate_subdomains:
+        print("Note: base-domain grouping uses a built-in suffix heuristic, not the full Public Suffix List.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
