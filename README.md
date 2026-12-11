@@ -1,4 +1,4 @@
-# Browser Visit Counter
+# Browsers Visit Counter
 
 A single-file Python script that counts recorded URL visit events across six browsers on Windows, macOS, and Linux. No third-party dependencies.
 
@@ -46,7 +46,7 @@ Browsers show you "top sites" but don't give raw visit counts, don't separate su
 ## Usage
 
 ```bash
-python browser_visit_counter.py
+python browsers_visit_counter.py
 ```
 
 | Flag | What it does |
@@ -61,13 +61,13 @@ Examples:
 
 ```bash
 # All visits, grouped by base domain
-python browser_visit_counter.py
+python browsers_visit_counter.py
 
 # Only youtube.com traffic, subdomains kept separate
-python browser_visit_counter.py --domain youtube.com --separate-subdomains
+python browsers_visit_counter.py --domain youtube.com --separate-subdomains
 
 # A specific month range
-python browser_visit_counter.py --from-date 2026-10-01 --to-date 2026-10-31
+python browsers_visit_counter.py --from-date 2026-10-01 --to-date 2026-10-31
 ```
 
 ## Output
@@ -171,4 +171,4 @@ all-zero column; a browser detected without a `BROWSER_COLUMNS` entry still coun
 python -m unittest discover -s tests -v
 ```
 
-Expected: 26 tests, all passing, in under a second. Tests use synthetic SQLite databases in `tempfile.TemporaryDirectory()` — they do not read your real history.
+Expected: 27 tests, all passing, in under a second. Tests use synthetic SQLite databases in `tempfile.TemporaryDirectory()` — they do not read your real history.
