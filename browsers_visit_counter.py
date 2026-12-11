@@ -5,9 +5,9 @@ Opera, and Firefox on Windows, macOS, and Linux.
 
 No third-party packages required.
 Outputs:
-  browser_visit_report/domain_summary.csv
-  browser_visit_report/url_details.csv
-  browser_visit_report/monthly_breakdown.csv
+  browsers_visit_report/domain_summary.csv
+  browsers_visit_report/url_details.csv
+  browsers_visit_report/monthly_breakdown.csv
 
 Examples:
   python browsers_visit_counter.py
@@ -493,8 +493,8 @@ def main() -> int:
     )
     parser.add_argument(
         "--output",
-        default="browser_visit_report",
-        help="Output directory (default: browser_visit_report).",
+        default="browsers_visit_report",
+        help="Output directory (default: browsers_visit_report).",
     )
     parser.add_argument(
         "--diagnose",
