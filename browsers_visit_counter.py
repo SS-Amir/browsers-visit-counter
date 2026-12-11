@@ -1,19 +1,19 @@
 """
-Browser Visit Counter
+Browsers Visit Counter
 Counts recorded URL visit events in Chrome, Edge, Brave, Vivaldi, Opera, and
 Firefox on Windows, macOS, and Linux.
 
 No third-party packages required.
 Outputs:
-  browser_visit_report/domain_summary.csv
-  browser_visit_report/url_details.csv
-  browser_visit_report/monthly_breakdown.csv
+  browsers_visit_report/domain_summary.csv
+  browsers_visit_report/url_details.csv
+  browsers_visit_report/monthly_breakdown.csv
 
 Examples:
-  python browser_visit_counter.py
-  python browser_visit_counter.py --separate-subdomains
-  python browser_visit_counter.py --domain example.com
-  python browser_visit_counter.py --from-date 2026-10-01 --to-date 2026-12-11
+  python browsers_visit_counter.py
+  python browsers_visit_counter.py --separate-subdomains
+  python browsers_visit_counter.py --domain example.com
+  python browsers_visit_counter.py --from-date 2026-10-01 --to-date 2026-12-11
 """
 
 from __future__ import annotations
@@ -145,7 +145,7 @@ def copy_sqlite_database(source: Path) -> Path | None:
     if not source.is_file():
         return None
 
-    temp_dir = Path(tempfile.mkdtemp(prefix="browser_history_"))
+    temp_dir = Path(tempfile.mkdtemp(prefix="browsers_history_"))
     destination = temp_dir / source.name
 
     try:
@@ -378,8 +378,8 @@ def main() -> int:
     )
     parser.add_argument(
         "--output",
-        default="browser_visit_report",
-        help="Output directory (default: browser_visit_report).",
+        default="browsers_visit_report",
+        help="Output directory (default: browsers_visit_report).",
     )
     args = parser.parse_args()
 

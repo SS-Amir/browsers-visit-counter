@@ -1,4 +1,4 @@
-"""Tests for browser_visit_counter.py.
+"""Tests for browsers_visit_counter.py.
 
 Run from the repository root:
     python -m unittest discover -s tests -v
@@ -17,7 +17,7 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
-import browser_visit_counter as mod
+import browsers_visit_counter as mod
 
 
 # Chrome and Firefox epochs for 2024-01-01 00:00:00 UTC, used by several tests.
