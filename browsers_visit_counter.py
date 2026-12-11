@@ -1,16 +1,17 @@
 """
 Browsers Visit Counter
-Counts recorded URL visit events in Chrome, Edge, Brave, Vivaldi, Opera, and
-Firefox on Windows, macOS, and Linux.
+Counts recorded URL visit events in Chrome, Chromium, Edge, Brave, Vivaldi,
+Opera, and Firefox on Windows, macOS, and Linux.
 
 No third-party packages required.
 Outputs:
-  browsers_visit_report/domain_summary.csv
-  browsers_visit_report/url_details.csv
-  browsers_visit_report/monthly_breakdown.csv
+  browser_visit_report/domain_summary.csv
+  browser_visit_report/url_details.csv
+  browser_visit_report/monthly_breakdown.csv
 
 Examples:
   python browsers_visit_counter.py
+  python browsers_visit_counter.py --diagnose
   python browsers_visit_counter.py --separate-subdomains
   python browsers_visit_counter.py --domain example.com
   python browsers_visit_counter.py --from-date 2026-10-01 --to-date 2026-12-11
@@ -34,8 +35,8 @@ from urllib.parse import urlsplit
 
 # Browsers that get their own column in domain_summary.csv and the console table.
 # Adding a name here without teaching the discovery code below about it simply
-# produces an always-zero column; adding a browser below without listing it here
-# still counts its visits in the Total column, just not per-browser.
+# produces an always-zero column; detecting a browser here not listed still
+# counts its visits in the Total column, just not per-browser.
 BROWSER_COLUMNS = ("Chrome", "Chromium", "Edge", "Brave", "Vivaldi", "Opera", "Firefox")
 
 # Heuristic only: Python's standard library does not include the Public Suffix List.
@@ -74,6 +75,7 @@ def _chromium_roots() -> dict[str, Path]:
             "Brave":    local / "BraveSoftware/Brave-Browser/User Data",
             "Vivaldi":  local / "Vivaldi/User Data",
         }
+
     if sys.platform == "darwin":
         base = Path.home() / "Library/Application Support"
         return {
@@ -96,24 +98,33 @@ def _chromium_roots() -> dict[str, Path]:
         return candidates[0]
 
     return {
-        "Chrome":   _first_existing(config / "google-chrome"),
+        "Chrome": _first_existing(
+            config / "google-chrome",
+            home / ".var/app/com.google.Chrome/config/google-chrome",
+        ),
         "Chromium": _first_existing(
             config / "chromium",
             home / "snap/chromium/common/chromium",
+            home / "snap/chromium/common/.config/chromium",
+            home / "snap/chromium/current/.config/chromium",
             home / ".var/app/org.chromium.Chromium/config/chromium",
         ),
-        "Edge":     _first_existing(config / "microsoft-edge"),
-        "Brave":    _first_existing(
+        "Edge": _first_existing(
+            config / "microsoft-edge",
+            home / ".var/app/com.microsoft.Edge/config/microsoft-edge",
+        ),
+        "Brave": _first_existing(
             config / "BraveSoftware/Brave-Browser",
             home / "snap/brave/current/.config/BraveSoftware/Brave-Browser",
             home / ".var/app/com.brave.Browser/config/BraveSoftware/Brave-Browser",
         ),
-        "Vivaldi":  _first_existing(
+        "Vivaldi": _first_existing(
             config / "vivaldi",
             home / "snap/vivaldi/current/.config/vivaldi",
             home / ".var/app/com.vivaldi.Vivaldi/config/vivaldi",
         ),
     }
+
 
 def _opera_profiles() -> list[tuple[str, str, Path]]:
     """Opera (and Opera GX) store History directly in the profile directory,
@@ -132,11 +143,14 @@ def _opera_profiles() -> list[tuple[str, str, Path]]:
             ("Opera", "GX",     base / "com.operasoftware.OperaGX/History"),
         ]
     else:
+        home = Path.home()
         xdg = os.environ.get("XDG_CONFIG_HOME")
-        config = Path(xdg) if xdg else Path.home() / ".config"
+        config = Path(xdg) if xdg else home / ".config"
+        flatpak = home / ".var/app"
         candidates = [
-            ("Opera", "Stable", config / "opera/History"),
-            ("Opera", "GX",     config / "opera-gx/History"),
+            ("Opera", "Stable",           config / "opera/History"),
+            ("Opera", "GX",               config / "opera-gx/History"),
+            ("Opera", "Stable (Flatpak)", flatpak / "com.opera.Opera/config/opera/History"),
         ]
     return [(b, p, path) for b, p, path in candidates if path.is_file()]
 
@@ -153,6 +167,7 @@ def _firefox_root() -> Path:
         appdata = os.environ.get("APPDATA")
         roaming = Path(appdata) if appdata else Path.home() / "AppData/Roaming"
         return roaming / "Mozilla/Firefox"
+
     if sys.platform == "darwin":
         return Path.home() / "Library/Application Support/Firefox"
 
@@ -169,8 +184,9 @@ def _firefox_root() -> Path:
     # "no profiles" against a real-looking path, not an empty string.
     return candidates[0]
 
+
 # ---------------------------------------------------------------------------
-# Database discovery and reading
+# Database discovery and copying
 # ---------------------------------------------------------------------------
 
 def copy_sqlite_database(source: Path) -> Path | None:
@@ -178,7 +194,7 @@ def copy_sqlite_database(source: Path) -> Path | None:
     if not source.is_file():
         return None
 
-    temp_dir = Path(tempfile.mkdtemp(prefix="browsers_history_"))
+    temp_dir = Path(tempfile.mkdtemp(prefix="browser_history_"))
     destination = temp_dir / source.name
 
     try:
@@ -263,8 +279,8 @@ def firefox_time(value: int | None) -> datetime | None:
 # ---------------------------------------------------------------------------
 
 def read_chromium(db_path: Path, profile: str, browser_name: str) -> list[dict]:
-    """Read History from a Chrome-schema database (Chrome, Edge, Brave,
-    Vivaldi, Opera — they all share the urls/visits schema)."""
+    """Read History from a Chrome-schema database (Chrome, Chromium, Edge,
+    Brave, Vivaldi, Opera — they all share the urls/visits schema)."""
     rows = []
     copied = copy_sqlite_database(db_path)
     if copied is None:
@@ -382,13 +398,79 @@ def write_csv(path: Path, headers: list[str], rows: list[dict]) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Diagnostics
+# ---------------------------------------------------------------------------
+
+def _diagnose() -> int:
+    """Print every path checked and what was found, without reading histories."""
+    print(f"Platform: {sys.platform}")
+    print(f"Python:   {sys.version.split()[0]}")
+    print(f"Home:     {Path.home()}")
+    print()
+
+    total_profiles = 0
+
+    print("Chromium-family browsers:")
+    for browser, root in _chromium_roots().items():
+        profiles = chromium_profiles(root, browser)
+        if profiles:
+            total_profiles += len(profiles)
+            for _, name, db in profiles:
+                print(f"  [FOUND] {browser} / {name}")
+                print(f"          {db}")
+        elif root.is_dir():
+            print(f"  [EMPTY] {browser}: root exists but has no profile History files")
+            print(f"          {root}")
+        else:
+            print(f"  [MISS ] {browser}: root does not exist")
+            print(f"          {root}")
+
+    print()
+    print("Opera:")
+    operas = _opera_profiles()
+    if operas:
+        total_profiles += len(operas)
+        for browser, name, db in operas:
+            print(f"  [FOUND] {browser} / {name}")
+            print(f"          {db}")
+    else:
+        print("  [MISS ] no Opera history databases found")
+
+    print()
+    print("Firefox:")
+    ff_root = _firefox_root()
+    ff_profiles = firefox_profiles(ff_root)
+    if ff_profiles:
+        total_profiles += len(ff_profiles)
+        for _, name, db in ff_profiles:
+            print(f"  [FOUND] Firefox / {name}")
+            print(f"          {db}")
+    elif ff_root.is_dir():
+        print("  [EMPTY] Firefox: root exists but no profiles.ini / places.sqlite")
+        print(f"          {ff_root}")
+    else:
+        print("  [MISS ] Firefox: root does not exist")
+        print(f"          {ff_root}")
+
+    print()
+    print(f"Total profiles found: {total_profiles}")
+    if total_profiles == 0:
+        print()
+        print("No browser history found. If you have a browser installed, one")
+        print("of the roots above does not match your installation. Compare the")
+        print("paths shown to your browser's actual data location.")
+        return 1
+    return 0
+
+
+# ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Count recorded URL visit events in Chrome, Edge, Brave, "
-                    "Vivaldi, Opera, and Firefox.",
+        description="Count recorded URL visit events in Chrome, Chromium, Edge, "
+                    "Brave, Vivaldi, Opera, and Firefox.",
     )
     parser.add_argument(
         "--separate-subdomains",
@@ -411,13 +493,21 @@ def main() -> int:
     )
     parser.add_argument(
         "--output",
-        default="browsers_visit_report",
-        help="Output directory (default: browsers_visit_report).",
+        default="browser_visit_report",
+        help="Output directory (default: browser_visit_report).",
+    )
+    parser.add_argument(
+        "--diagnose",
+        action="store_true",
+        help="Print every path checked and what was found there, then exit.",
     )
     args = parser.parse_args()
 
     if args.from_date and args.to_date and args.from_date > args.to_date:
         parser.error("--from-date must be on or before --to-date.")
+
+    if args.diagnose:
+        return _diagnose()
 
     # Discover every profile we can find across all supported browsers.
     sources: list[tuple[str, str, Path]] = []
@@ -427,8 +517,9 @@ def main() -> int:
     sources.extend(firefox_profiles(_firefox_root()))
 
     if not sources:
-        print("No Chrome, Edge, Brave, Vivaldi, Opera, or Firefox history "
-              "databases were found.")
+        print("No Chrome, Chromium, Edge, Brave, Vivaldi, Opera, or Firefox")
+        print("history databases were found.")
+        print("Run with --diagnose to see which paths were checked.")
         return 1
 
     # Read every recorded visit from every discovered profile.
@@ -535,7 +626,7 @@ def main() -> int:
 
     # Console summary.
     header = (
-        f"{'DOMAIN':30} "
+        f"{'DOMAIN':28} "
         + " ".join(f"{b.upper():>8}" for b in BROWSER_COLUMNS)
         + f" {'TOTAL':>9}"
     )
@@ -543,7 +634,7 @@ def main() -> int:
     print(header)
     print("-" * len(header))
     for row in summary_rows[:30]:
-        line = f"{row['domain'][:30]:30} "
+        line = f"{row['domain'][:28]:28} "
         line += " ".join(f"{row[f'{b} visits']:8}" for b in BROWSER_COLUMNS)
         line += f" {row['Total visits']:9}"
         print(line)
